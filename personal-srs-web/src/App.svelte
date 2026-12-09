@@ -109,6 +109,9 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
     let aiPromptMenuOpen = false;
     let aiChatOpen = false;
     let cardFontScale = 1;
+    let searchInput = "";
+    let searchDebounceTimer: number | undefined;
+    let localCacheTimer: number | undefined;
 
     $: due = dueCards(collection.cards, schedulerNow);
     $: upcoming = upcomingCards(collection.cards, schedulerNow);
@@ -139,9 +142,12 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
     $: currentAiMessages = currentCard ? (aiChatsByCard[currentCard.id] ?? []) : [];
     $: cardFontScaleLabel = `${Math.round(cardFontScale * 100)}%`;
     $: cardFontScaleProgress = `${Math.round(((cardFontScale - 0.85) / 0.5) * 100)}%`;
+    // 컬렉션을 매번 직렬화하면 카드 수가 많을 때 비싸므로 디바운스
     $: if (loaded && session) {
-        localStorage.setItem(storageKey, JSON.stringify(collection));
+        scheduleLocalCacheWrite(collection);
     }
+    // 검색 입력 디바운스: 큰 카드 목록에서 매 keystroke 필터링 방지
+    $: scheduleSearchUpdate(searchInput);
     $: if (currentCard?.id !== aiCardId) {
         aiStatus = "";
         aiDraft = "";
@@ -152,21 +158,48 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
 
     onMount(() => {
         let unsubscribe: (() => void) | undefined;
-        const schedulerTimer = window.setInterval(() => {
+        let cancelled = false;
+        let schedulerTimer: number | undefined;
+
+        function tickScheduler(): void {
             schedulerNow = new Date();
-        }, 15_000);
+            scheduleNextTick();
+        }
+
+        function scheduleNextTick(): void {
+            if (schedulerTimer !== undefined) {
+                window.clearTimeout(schedulerTimer);
+            }
+            // 가장 가까운 미래의 due 시각까지로 동적 인터벌 설정.
+            // 카드가 없거나 60초 안에 due가 없으면 60초마다 갱신.
+            const now = schedulerNow.getTime();
+            let nextEvent = Infinity;
+            for (const card of collection.cards) {
+                const due = new Date(card.dueAt).getTime();
+                if (due > now && due < nextEvent) {
+                    nextEvent = due;
+                }
+            }
+            const delay = Number.isFinite(nextEvent)
+                ? Math.min(Math.max(nextEvent - now, 1000), 60_000)
+                : 60_000;
+            schedulerTimer = window.setTimeout(tickScheduler, delay);
+        }
+
         geminiApiKey = localStorage.getItem(geminiApiKeyStorageKey) ?? "";
         geminiApiKeyInput = geminiApiKey;
         cardFontScale = readStoredFontScale();
 
         async function initAuth(): Promise<void> {
             const sessionResult = await supabase.auth.getSession();
+            if (cancelled) return;
             session = sessionResult.data.session;
             authReady = true;
 
             if (session) {
                 await refreshRemoteCollection(session.user.id);
             }
+            if (cancelled) return;
 
             const { data } = supabase.auth.onAuthStateChange((_event, nextSession) => {
                 session = nextSession;
@@ -177,13 +210,63 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
                     loaded = false;
                 }
             });
+            if (cancelled) {
+                data.subscription.unsubscribe();
+                return;
+            }
             unsubscribe = () => data.subscription.unsubscribe();
         }
 
+        function handleGlobalKey(event: KeyboardEvent): void {
+            // 입력 중에는 단축키 무시
+            const target = event.target as HTMLElement | null;
+            if (
+                target &&
+                (target.tagName === "INPUT" ||
+                    target.tagName === "TEXTAREA" ||
+                    target.isContentEditable)
+            ) {
+                return;
+            }
+            if (event.metaKey || event.ctrlKey || event.altKey) {
+                return;
+            }
+            // 복습 탭에서만 단축키 동작
+            if (activeTab !== "review") {
+                return;
+            }
+
+            if (event.key === " " || event.key === "Spacebar") {
+                event.preventDefault();
+                flipCurrentCard();
+                return;
+            }
+
+            if (showBack && currentCard) {
+                const map: Record<string, Rating> = {
+                    "1": "again",
+                    "2": "hard",
+                    "3": "good",
+                    "4": "easy",
+                };
+                const rating = map[event.key];
+                if (rating) {
+                    event.preventDefault();
+                    void review(rating);
+                }
+            }
+        }
+
+        window.addEventListener("keydown", handleGlobalKey);
+        scheduleNextTick();
         void initAuth();
         return () => {
+            cancelled = true;
             unsubscribe?.();
-            window.clearInterval(schedulerTimer);
+            window.removeEventListener("keydown", handleGlobalKey);
+            if (schedulerTimer !== undefined) {
+                window.clearTimeout(schedulerTimer);
+            }
         };
     });
 
@@ -286,6 +369,28 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
             return 1;
         }
         return Math.min(1.35, Math.max(0.85, value));
+    }
+
+    function scheduleLocalCacheWrite(value: SrsCollection): void {
+        if (localCacheTimer !== undefined) {
+            window.clearTimeout(localCacheTimer);
+        }
+        localCacheTimer = window.setTimeout(() => {
+            try {
+                localStorage.setItem(storageKey, JSON.stringify(value));
+            } catch {
+                // 저장공간 부족 등은 무시 — 원격 동기화가 진정한 저장소.
+            }
+        }, 300);
+    }
+
+    function scheduleSearchUpdate(value: string): void {
+        if (searchDebounceTimer !== undefined) {
+            window.clearTimeout(searchDebounceTimer);
+        }
+        searchDebounceTimer = window.setTimeout(() => {
+            search = value;
+        }, 160);
     }
 
     function flipCurrentCard(): void {
@@ -459,7 +564,12 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
             return;
         }
 
-        const result = answerCard(currentCard, rating, collection.settings);
+        const result = answerCard(
+            currentCard,
+            rating,
+            collection.settings,
+            new Date(),
+        );
         collection = {
             ...collection,
             cards: collection.cards.map((card) =>
@@ -539,6 +649,13 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
     }
 
     async function deleteCard(cardId: string): Promise<void> {
+        const target = collection.cards.find((card) => card.id === cardId);
+        const preview =
+            target?.front.trim().split("\n")[0].slice(0, 40) ?? "이 카드";
+        if (!window.confirm(`정말 삭제할까요?\n\n"${preview}"`)) {
+            return;
+        }
+
         syncing = true;
         try {
             await deleteRemoteCard(cardId);
@@ -611,9 +728,14 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
         const link = document.createElement("a");
         link.href = url;
         link.download = `personal-srs-${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(link);
         link.click();
-        URL.revokeObjectURL(url);
-        fileStatus = `${collection.cards.length} cards exported.`;
+        // 일부 브라우저는 click 직후 즉시 revoke하면 다운로드가 취소됨
+        window.setTimeout(() => {
+            URL.revokeObjectURL(url);
+            link.remove();
+        }, 200);
+        fileStatus = `카드 ${collection.cards.length}장을 내보냈어요.`;
     }
 
     function loadCollection(): SrsCollection {
@@ -653,7 +775,35 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
     }
 
     function formatReviewOutcome(entry: ReviewLogEntry, card: SrsCard): string {
-        return `${entry.rating.toUpperCase()} -> ${entry.nextPhase}, next ${nextDueLabel(card)}`;
+        const ratingLabel = ratingLabelKo(entry.rating);
+        const phaseLabel = phaseLabelKo(entry.nextPhase);
+        return `${ratingLabel} → ${phaseLabel} · 다음 ${nextDueLabel(card)}`;
+    }
+
+    function ratingLabelKo(rating: Rating): string {
+        switch (rating) {
+            case "again":
+                return "다시";
+            case "hard":
+                return "어려움";
+            case "good":
+                return "좋음";
+            case "easy":
+                return "쉬움";
+        }
+    }
+
+    function phaseLabelKo(phase: SrsCard["phase"]): string {
+        switch (phase) {
+            case "new":
+                return "신규";
+            case "learning":
+                return "학습";
+            case "review":
+                return "복습";
+            case "relearning":
+                return "재학습";
+        }
     }
 
     function renderMarkdown(value: string): string {
@@ -775,7 +925,7 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
             .replace(/\*([^*]+)\*/g, "<em>$1</em>")
             .replace(
                 /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
-                '<a href="$2" target="_blank" rel="noreferrer">$1</a>',
+                '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
             );
     }
 
@@ -1153,8 +1303,8 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
                                 role="button"
                                 tabindex="0"
                                 aria-label={showBack
-                                    ? "Tap to show question"
-                                    : "Tap to show answer"}
+                                    ? "탭하여 질문 보기"
+                                    : "탭하여 정답 보기"}
                                 on:click={flipCurrentCard}
                                 on:keydown={handleFlipKey}
                             >
@@ -1189,7 +1339,7 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
                                     <section class="card-face card-back">
                                         <div class="card-meta">
                                             <span>{currentCard.deck}</span>
-                                            <span>{currentCard.phase}</span>
+                                            <span>{phaseLabelKo(currentCard.phase)}</span>
                                         </div>
                                         <div class="card-center">
                                             <p class="field-label">Back</p>
@@ -1204,10 +1354,10 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
                                                 <a
                                                     href={currentCard.source}
                                                     target="_blank"
-                                                    rel="noreferrer"
+                                                    rel="noopener noreferrer"
                                                     on:click|stopPropagation
                                                 >
-                                                    Source
+                                                    출처
                                                 </a>
                                             {/if}
                                             <p class="tap-hint">탭하여 질문 보기</p>
@@ -1429,7 +1579,7 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
 
                         <label class="search-box">
                             <span>검색</span>
-                            <input bind:value={search} autocomplete="off" placeholder="앞면, 뒷면, 덱, 태그 검색..." />
+                            <input bind:value={searchInput} autocomplete="off" placeholder="앞면, 뒷면, 덱, 태그 검색..." />
                         </label>
 
                         {#if editingId}
@@ -1490,7 +1640,7 @@ License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
                                             {@html renderMarkdown(card.back)}
                                         </div>
                                         <small>
-                                            {card.deck} · {card.phase} · {nextDueLabel(card)}
+                                            {card.deck} · {phaseLabelKo(card.phase)} · {nextDueLabel(card)}
                                         </small>
                                     </div>
                                     <div class="row-actions">

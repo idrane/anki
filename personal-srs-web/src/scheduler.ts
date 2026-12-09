@@ -226,10 +226,10 @@ export function studyStreakDays(reviewLog: ReviewLogEntry[], now = new Date()): 
 export function nextDueLabel(card: SrsCard, now = new Date()): string {
     const due = new Date(card.dueAt);
     if (due.getTime() <= now.getTime()) {
-        return "due now";
+        return "지금";
     }
 
-    return `in ${formatIntervalLabel(now, due)}`;
+    return `${formatIntervalLabel(now, due)} 후`;
 }
 
 export function formatDateTime(value: string): string {
@@ -559,20 +559,37 @@ function formatIntervalLabel(start: Date, end: Date): string {
     const millis = Math.max(end.getTime() - start.getTime(), 0);
     const minutes = Math.max(Math.round(millis / minuteMillis), 1);
     if (minutes < 60) {
-        return `${minutes}m`;
+        return `${minutes}분`;
     }
 
     const hours = Math.round(minutes / 60);
     if (hours < 36) {
-        return `${hours}h`;
+        return `${hours}시간`;
     }
 
     const days = Math.round(hours / 24);
-    return `${days}d`;
+    if (days < 30) {
+        return `${days}일`;
+    }
+
+    if (days < 365) {
+        return `${Math.round(days / 30)}개월`;
+    }
+
+    return `${Math.round((days / 365) * 10) / 10}년`;
 }
 
 function labelForRating(rating: Rating): string {
-    return rating[0].toUpperCase() + rating.slice(1);
+    switch (rating) {
+        case "again":
+            return "다시";
+        case "hard":
+            return "어려움";
+        case "good":
+            return "좋음";
+        case "easy":
+            return "쉬움";
+    }
 }
 
 function dateKey(date: Date): string {
